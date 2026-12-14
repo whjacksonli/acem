@@ -1,0 +1,11 @@
+# Local certificates and private keys (never commit!)
+certs/
+*.key
+*.pem
+*.crt
+*.csr
+*.srl
+*.log
+
+# OS files
+.DS_Store
