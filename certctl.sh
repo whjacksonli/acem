@@ -28,10 +28,12 @@ if [ -t 1 ]; then
     C_GREEN='\033[0;32m'
     C_YELLOW='\033[0;33m'
     C_BLUE='\033[0;34m'
+    C_CYAN='\033[0;36m'
+    C_DIM='\033[2m'
     C_BOLD='\033[1m'
     C_RESET='\033[0m'
 else
-    C_RED='' C_GREEN='' C_YELLOW='' C_BLUE='' C_BOLD='' C_RESET=''
+    C_RED='' C_GREEN='' C_YELLOW='' C_BLUE='' C_CYAN='' C_DIM='' C_BOLD='' C_RESET=''
 fi
 
 log_info()  { printf "%s %b[INFO]%b  %s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$C_BLUE" "$C_RESET" "$*"; }
@@ -1102,16 +1104,404 @@ cmd_install_acme() {
     install_acme_sh "$email"
 }
 
+cmd_delete() {
+    local domain=""
+    local yes="0"
+    local out_dir="$DEFAULT_CERT_DIR"
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -d|--domain)
+                [ $# -ge 2 ] || die "$1 需要参数"
+                domain="$2"; shift 2 ;;
+            -y|--yes)
+                yes="1"; shift ;;
+            --out-dir)
+                [ $# -ge 2 ] || die "$1 需要参数"
+                out_dir="$2"; shift 2 ;;
+            -h|--help)
+                show_usage; exit 0 ;;
+            *)
+                die "未知参数: ${1}（运行 $0 help 查看用法）" ;;
+        esac
+    done
+
+    [ -n "$domain" ] || die "请指定要删除的主域名，例如: -d example.com"
+    local dir_name
+    dir_name="$(sanitize_dir_name "$domain")"
+    [ "$dir_name" != "ca" ] || die "不能使用 delete 删除根 CA 目录"
+
+    local target_dir="$out_dir/$dir_name"
+    [ -f "$target_dir/meta.conf" ] || die "未找到受管证书: ${domain}（目录: ${target_dir}）"
+
+    if [ "$yes" != "1" ]; then
+        local ans=""
+        printf "确认删除受管证书 [%s]（目录: %s）？[y/N]: " "$domain" "$target_dir"
+        read -r ans || return 1
+        case "$ans" in
+            y|Y|yes|YES) ;;
+            *) log_info "已取消删除。"; return 0 ;;
+        esac
+    fi
+
+    rm -rf "$target_dir"
+    log_ok "已删除受管证书: ${domain}"
+}
+
+# ---------- 终端交互式菜单（TUI） ----------
+
+menu_pause() {
+    printf "\n%b按回车键返回主菜单...%b" "$C_DIM" "$C_RESET"
+    local _dummy=""
+    read -r _dummy || true
+}
+
+menu_prompt() {
+    local label="$1"
+    local default_val="${2:-}"
+    local input=""
+    if [ -n "$default_val" ]; then
+        printf "%b%s%b [%s]: " "$C_CYAN" "$label" "$C_RESET" "$default_val" >&2
+    else
+        printf "%b%s%b: " "$C_CYAN" "$label" "$C_RESET" >&2
+    fi
+    if ! read -r input; then
+        return 1
+    fi
+    # 去除首尾空白
+    input="$(printf '%s' "$input" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    if [ -z "$input" ]; then
+        printf '%s' "$default_val"
+    else
+        printf '%s' "$input"
+    fi
+}
+
+menu_render_dashboard() {
+    local out_dir="$1"
+    [ -t 1 ] && clear || true
+
+    # 统计根 CA 状态
+    local ca_status
+    if [ -f "$out_dir/ca/rootCA.crt" ] && [ -f "$out_dir/ca/rootCA.key" ]; then
+        local ca_days
+        ca_days="$(get_cert_days_left "$out_dir/ca/rootCA.crt")"
+        ca_status="${C_GREEN}已初始化${C_RESET}（剩余 ${ca_days} 天）"
+    else
+        ca_status="${C_YELLOW}未初始化${C_RESET}（签发自签证书时自动创建）"
+    fi
+
+    # 统计证书数量与状态
+    local total=0 valid=0 expiring=0 expired=0
+    local meta_file cert_dir cert_file threshold
+    if [ -d "$out_dir" ]; then
+        for meta_file in "$out_dir"/*/meta.conf; do
+            [ -f "$meta_file" ] || continue
+            total=$((total + 1))
+            cert_dir="$(dirname "$meta_file")"
+            load_meta "$meta_file"
+            cert_file="$cert_dir/cert.pem"
+            threshold="${META_RENEW_DAYS:-$DEFAULT_RENEW_DAYS}"
+            if [ ! -f "$cert_file" ] || ! openssl x509 -in "$cert_file" -noout -checkend 0 >/dev/null 2>&1; then
+                expired=$((expired + 1))
+            elif cert_needs_renewal "$cert_file" "$threshold"; then
+                expiring=$((expiring + 1))
+            else
+                valid=$((valid + 1))
+            fi
+        done
+    fi
+
+    local cert_summary="共 ${total} 张"
+    if [ "$total" -gt 0 ]; then
+        cert_summary="${cert_summary}（${C_GREEN}正常 ${valid}${C_RESET} / ${C_YELLOW}临期 ${expiring}${C_RESET} / ${C_RED}过期 ${expired}${C_RESET}）"
+    fi
+
+    # 统计 crontab 状态
+    local cron_status="${C_YELLOW}未开启${C_RESET}"
+    if command -v crontab >/dev/null 2>&1; then
+        local cron_line
+        cron_line="$(crontab -l 2>/dev/null | grep '# certctl-auto-renew' | head -n1 || true)"
+        if [ -n "$cron_line" ]; then
+            local sched
+            sched="$(printf '%s' "$cron_line" | awk '{print $1" "$2" "$3" "$4" "$5}')"
+            cron_status="${C_GREEN}已开启${C_RESET}（${sched}）"
+        fi
+    fi
+
+    printf "%b╔══════════════════════════════════════════════════════════════╗%b\n" "$C_CYAN" "$C_RESET"
+    printf "%b║%b                %bcertctl 证书管理控制台%b                        %b║%b\n" "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+    printf "%b╚══════════════════════════════════════════════════════════════╝%b\n" "$C_CYAN" "$C_RESET"
+    printf "  %b证书目录%b : %s\n" "$C_BOLD" "$C_RESET" "$out_dir"
+    printf "  %b本地根CA%b : %b\n" "$C_BOLD" "$C_RESET" "$ca_status"
+    printf "  %b受管证书%b : %b\n" "$C_BOLD" "$C_RESET" "$cert_summary"
+    printf "  %b自动续期%b : %b\n" "$C_BOLD" "$C_RESET" "$cron_status"
+    printf "%b────────────────────────────────────────────────────────────────%b\n" "$C_DIM" "$C_RESET"
+    printf "  %b[1]%b 申请自签证书（本地私有根 CA，支持域名 / 通配符 / IP）\n" "$C_GREEN" "$C_RESET"
+    printf "  %b[2]%b 申请 90 天证书（Let's Encrypt / ZeroSSL，Standalone 80 端口）\n" "$C_GREEN" "$C_RESET"
+    printf "  %b[3]%b 查看所有受管证书列表与状态\n" "$C_BLUE" "$C_RESET"
+    printf "  %b[4]%b 立即检查并续期即将到期的证书\n" "$C_BLUE" "$C_RESET"
+    printf "  %b[5]%b 本地私有根 CA 管理（查看信息 / 初始化）\n" "$C_BLUE" "$C_RESET"
+    printf "  %b[6]%b 定时自动续期管理（开启 / 查看 / 关闭 crontab）\n" "$C_BLUE" "$C_RESET"
+    printf "  %b[7]%b 查看续期日志（renew.log）\n" "$C_BLUE" "$C_RESET"
+    printf "  %b[8]%b 删除指定受管证书\n" "$C_YELLOW" "$C_RESET"
+    printf "  %b[0]%b 退出\n" "$C_DIM" "$C_RESET"
+    printf "%b────────────────────────────────────────────────────────────────%b\n" "$C_DIM" "$C_RESET"
+}
+
+menu_selfsigned() {
+    local out_dir="$1"
+    printf "\n%b== 申请自签证书（本地私有根 CA 签发）==%b\n" "$C_BOLD" "$C_RESET"
+    local raw_domains days key_type renew_days
+    raw_domains="$(menu_prompt "请输入域名或 IP（多个用空格或逗号分隔，如 app.local *.app.local 127.0.0.1）" "")" || return 0
+    if [ -z "$raw_domains" ]; then
+        log_warn "未输入域名，已取消。"
+        return 0
+    fi
+    days="$(menu_prompt "证书有效期（天）" "$DEFAULT_SELFSIGNED_DAYS")" || return 0
+    key_type="$(menu_prompt "密钥类型（ec256 / ec384 / rsa2048 / rsa4096）" "$DEFAULT_KEY_TYPE")" || return 0
+    renew_days="$(menu_prompt "到期前多少天自动续期" "$DEFAULT_RENEW_DAYS")" || return 0
+
+    local normalized args=()
+    normalized="$(printf '%s' "$raw_domains" | tr ',' ' ')"
+    local d
+    for d in $normalized; do
+        [ -n "$d" ] || continue
+        args+=(-d "$d")
+    done
+    args+=(--days "$days" --key-type "$key_type" --renew-days "$renew_days" --out-dir "$out_dir")
+    printf "\n"
+    ( cmd_selfsigned "${args[@]}" ) || true
+}
+
+menu_acme() {
+    local out_dir="$1"
+    printf "\n%b== 申请 90 天公共受信任证书（Standalone 模式）==%b\n" "$C_BOLD" "$C_RESET"
+    printf "%b提示：请确保域名已解析到本机公网 IP、已安装 socat 且 80 端口空闲。%b\n\n" "$C_DIM" "$C_RESET"
+
+    local raw_domains ca email key_type renew_days http_port staging_ans
+    raw_domains="$(menu_prompt "请输入域名（多个用空格或逗号分隔，如 example.com www.example.com）" "")" || return 0
+    if [ -z "$raw_domains" ]; then
+        log_warn "未输入域名，已取消。"
+        return 0
+    fi
+    ca="$(menu_prompt "证书颁发机构（letsencrypt / zerossl）" "letsencrypt")" || return 0
+    email="$(menu_prompt "联系邮箱（ZeroSSL 必填，Let's Encrypt 建议填写）" "")" || return 0
+    key_type="$(menu_prompt "密钥类型（ec256 / ec384 / rsa2048 / rsa4096）" "$DEFAULT_KEY_TYPE")" || return 0
+    renew_days="$(menu_prompt "到期前多少天自动续期" "$DEFAULT_RENEW_DAYS")" || return 0
+    http_port="$(menu_prompt "Standalone 监听端口" "$DEFAULT_HTTP_PORT")" || return 0
+    staging_ans="$(menu_prompt "是否使用 Let's Encrypt 测试环境（staging）？(y/N)" "N")" || return 0
+
+    local normalized args=()
+    normalized="$(printf '%s' "$raw_domains" | tr ',' ' ')"
+    local d
+    for d in $normalized; do
+        [ -n "$d" ] || continue
+        args+=(-d "$d")
+    done
+    args+=(--ca "$ca" --key-type "$key_type" --renew-days "$renew_days" --http-port "$http_port" --out-dir "$out_dir")
+    [ -n "$email" ] && args+=(--email "$email")
+    case "$staging_ans" in
+        y|Y|yes|YES) args+=(--staging) ;;
+    esac
+
+    printf "\n"
+    ( cmd_acme "${args[@]}" ) || true
+}
+
+menu_renew() {
+    local out_dir="$1"
+    printf "\n%b== 检查并续期证书 ==%b\n" "$C_BOLD" "$C_RESET"
+    printf "  [1] 仅续期即将到期的证书（默认）\n"
+    printf "  [2] 强制续期全部受管证书\n"
+    printf "  [3] 强制续期指定单个主域名\n"
+    printf "  [0] 返回\n"
+    local sub
+    sub="$(menu_prompt "请选择" "1")" || return 0
+    printf "\n"
+    case "$sub" in
+        1) ( cmd_renew --out-dir "$out_dir" ) || true ;;
+        2) ( cmd_renew --force --out-dir "$out_dir" ) || true ;;
+        3)
+            local dom
+            dom="$(menu_prompt "请输入要强制续期的主域名" "")" || return 0
+            [ -n "$dom" ] && ( cmd_renew --force -d "$dom" --out-dir "$out_dir" ) || true
+            ;;
+        0) return 0 ;;
+        *) log_warn "无效选项: ${sub}" ;;
+    esac
+}
+
+menu_ca() {
+    local out_dir="$1"
+    printf "\n%b== 本地私有根 CA 管理 ==%b\n" "$C_BOLD" "$C_RESET"
+    printf "  [1] 查看根 CA 详情与信任库导入命令（默认）\n"
+    printf "  [2] 初始化本地私有根 CA\n"
+    printf "  [3] 强制重建根 CA（会覆盖旧根 CA）\n"
+    printf "  [0] 返回\n"
+    local sub
+    sub="$(menu_prompt "请选择" "1")" || return 0
+    printf "\n"
+    case "$sub" in
+        1)
+            ( cmd_ca info --out-dir "$out_dir" ) || true
+            ;;
+        2|3)
+            local cn days key_type
+            cn="$(menu_prompt "根 CA 名称（CN）" "$DEFAULT_CA_CN")" || return 0
+            days="$(menu_prompt "根 CA 有效期（天）" "$DEFAULT_CA_DAYS")" || return 0
+            key_type="$(menu_prompt "根 CA 密钥类型（rsa4096 / ec384）" "$DEFAULT_CA_KEY_TYPE")" || return 0
+            if [ "$sub" = "3" ]; then
+                local confirm
+                confirm="$(menu_prompt "重建会覆盖旧根 CA，确认继续？(y/N)" "N")" || return 0
+                case "$confirm" in
+                    y|Y|yes|YES) ( cmd_ca init --cn "$cn" --days "$days" --key-type "$key_type" --force --out-dir "$out_dir" ) || true ;;
+                    *) log_info "已取消重建。" ;;
+                esac
+            else
+                ( cmd_ca init --cn "$cn" --days "$days" --key-type "$key_type" --out-dir "$out_dir" ) || true
+            fi
+            ;;
+        0) return 0 ;;
+        *) log_warn "无效选项: ${sub}" ;;
+    esac
+}
+
+menu_cron() {
+    local out_dir="$1"
+    printf "\n%b== 定时自动续期管理（crontab）==%b\n" "$C_BOLD" "$C_RESET"
+    ( cmd_cron status --out-dir "$out_dir" ) || true
+    printf "\n  [1] 开启 / 更新每日自动续期\n"
+    printf "  [2] 关闭并移除自动续期任务\n"
+    printf "  [0] 返回\n"
+    local sub
+    sub="$(menu_prompt "请选择" "1")" || return 0
+    printf "\n"
+    case "$sub" in
+        1)
+            local sched rdays
+            sched="$(menu_prompt "cron 执行时间表达式" "30 3 * * *")" || return 0
+            rdays="$(menu_prompt "统一续期阈值天数（留空则按各证书自身配置）" "")" || return 0
+            if [ -n "$rdays" ]; then
+                ( cmd_cron install --schedule "$sched" --renew-days "$rdays" --out-dir "$out_dir" ) || true
+            else
+                ( cmd_cron install --schedule "$sched" --out-dir "$out_dir" ) || true
+            fi
+            ;;
+        2)
+            ( cmd_cron remove --out-dir "$out_dir" ) || true
+            ;;
+        0) return 0 ;;
+        *) log_warn "无效选项: ${sub}" ;;
+    esac
+}
+
+menu_logs() {
+    local out_dir="$1"
+    local log_file="$out_dir/renew.log"
+    printf "\n%b== 续期日志（%s，最近 40 行）==%b\n\n" "$C_BOLD" "$log_file" "$C_RESET"
+    if [ -f "$log_file" ]; then
+        tail -n 40 "$log_file"
+    else
+        log_info "暂无续期日志文件（${log_file}）。"
+    fi
+}
+
+menu_delete() {
+    local out_dir="$1"
+    printf "\n%b== 删除受管证书 ==%b\n\n" "$C_BOLD" "$C_RESET"
+    local domains=()
+    local meta_file
+    if [ -d "$out_dir" ]; then
+        for meta_file in "$out_dir"/*/meta.conf; do
+            [ -f "$meta_file" ] || continue
+            load_meta "$meta_file"
+            domains+=("$META_PRIMARY_DOMAIN")
+        done
+    fi
+
+    if [ ${#domains[@]} -eq 0 ]; then
+        log_info "当前没有可删除的受管证书。"
+        return 0
+    fi
+
+    local i=1 d
+    for d in "${domains[@]}"; do
+        printf "  [%d] %s\n" "$i" "$d"
+        i=$((i + 1))
+    done
+    printf "  [0] 返回\n"
+
+    local idx
+    idx="$(menu_prompt "请输入要删除的编号" "0")" || return 0
+    [ "$idx" != "0" ] || return 0
+    if ! is_uint "$idx" || [ "$idx" -lt 1 ] || [ "$idx" -gt ${#domains[@]} ]; then
+        log_warn "无效编号: ${idx}"
+        return 0
+    fi
+
+    local target_domain="${domains[$((idx - 1))]}"
+    printf "\n"
+    ( cmd_delete -d "$target_domain" --out-dir "$out_dir" ) || true
+}
+
+cmd_menu() {
+    local out_dir="$DEFAULT_CERT_DIR"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --out-dir)
+                [ $# -ge 2 ] || die "$1 需要参数"
+                out_dir="$2"; shift 2 ;;
+            -h|--help)
+                show_usage; exit 0 ;;
+            *)
+                die "未知参数: ${1}（运行 $0 help 查看用法）" ;;
+        esac
+    done
+
+    local choice=""
+    while true; do
+        menu_render_dashboard "$out_dir"
+        printf "%b请选择操作 [0-8]: %b" "$C_BOLD" "$C_RESET"
+        if ! read -r choice; then
+            printf "\n"
+            break
+        fi
+        case "$choice" in
+            1) menu_selfsigned "$out_dir"; menu_pause ;;
+            2) menu_acme "$out_dir"; menu_pause ;;
+            3) printf "\n"; ( cmd_list --out-dir "$out_dir" ) || true; menu_pause ;;
+            4) menu_renew "$out_dir"; menu_pause ;;
+            5) menu_ca "$out_dir"; menu_pause ;;
+            6) menu_cron "$out_dir"; menu_pause ;;
+            7) menu_logs "$out_dir"; menu_pause ;;
+            8) menu_delete "$out_dir"; menu_pause ;;
+            0|q|Q)
+                log_info "已退出 certctl 控制台。"
+                break
+                ;;
+            '') continue ;;
+            *)
+                log_warn "无效选项: ${choice}（请输入 0-8）"
+                menu_pause
+                ;;
+        esac
+    done
+}
+
 show_usage() {
     cat <<EOF
 ${C_BOLD}certctl.sh${C_RESET} - Linux 本地私有 CA 自签 & 90 天证书申请与自动续期脚本
 
 用法:
+  $0                                    无参数运行时自动进入交互式菜单控制台
+  $0 menu       [--out-dir <目录>]      打开终端交互式菜单控制台
   $0 ca         <init|info> [选项]      初始化或查看本地私有根 CA
   $0 selfsigned -d <域名/IP> [选项]     使用本地私有根 CA 签发自签证书（支持多域名/通配符/IP）
   $0 acme       -d <域名>    [选项]     申请 90 天免费证书（Standalone 80 端口验证）
   $0 renew      [选项]                  检查所有受管证书，到期前自动更新
   $0 list       [--out-dir <目录>]      查看所有受管证书状态与剩余天数
+  $0 delete     -d <主域名> [-y]        删除指定受管证书
   $0 cron       <install|status|remove> 管理每日自动续期定时任务（crontab）
   $0 install-acme [--email <邮箱>]      手动安装 acme.sh（申请 90 天证书时也会自动安装）
 
@@ -1162,14 +1552,24 @@ EOF
 # ---------- 入口 ----------
 
 main() {
-    local subcmd="${1:-help}"
+    if [ $# -eq 0 ]; then
+        if [ -t 0 ]; then
+            cmd_menu
+        else
+            show_usage
+        fi
+        return 0
+    fi
+    local subcmd="$1"
     shift || true
     case "$subcmd" in
+        menu|ui)          cmd_menu "$@" ;;
         ca)               cmd_ca "$@" ;;
         selfsigned|self)  cmd_selfsigned "$@" ;;
         acme|90d|le)      cmd_acme "$@" ;;
         renew)            cmd_renew "$@" ;;
         list|ls|status)   cmd_list "$@" ;;
+        delete|rm)        cmd_delete "$@" ;;
         cron)             cmd_cron "$@" ;;
         install-acme)     cmd_install_acme "$@" ;;
         help|-h|--help)   show_usage ;;
